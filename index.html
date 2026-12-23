@@ -8,14 +8,16 @@
 <script data-manual>
 /*
  * Outapp: moves a visitor from an in-app browser to their default browser.
- * script src="outapp.js"> starts by itself (add data-manual to prevent that).
- * With a bundler: import Outapp from './outapp.js'; Outapp.init();
+ * (script tag)(script tag) starts by itself. With data-manual it does nothing to the page
+ * and only serves links marked data-outapp: <a href="https://example.com" data-outapp>Open</a>
+ * With a bundler: import Outapp from './outapp.js'; Outapp.init(); and/or Outapp.bindLinks();
  */
 (function (root, factory) {
   var api = factory();
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.Outapp = api;
   var script = document.currentScript;
+  api.bindLinks();
   if (script && script.hasAttribute('data-manual')) return;
   api.init(root.OUTAPP_OPTIONS);
 })(typeof self !== 'undefined' ? self : this, function () {
@@ -160,7 +162,7 @@
 
   // Tries intent:// in a hidden frame: if the app cannot handle it, only the frame breaks.
   // No automatic second try: if the app asks "Leave the app?", it would open that dialog twice.
-  function leaveByFrame(href) {
+  function leaveByFrame(href, onResult) {
     var csp = false;
     function onCsp(e) { if (/^frame-src|^child-src|^default-src/.test(e.violatedDirective)) csp = true; }
     document.addEventListener('securitypolicyviolation', onCsp);
@@ -177,6 +179,7 @@
       frameResult = csp ? 'unknown' : readable ? 'caught' : 'broken';
       document.removeEventListener('securitypolicyviolation', onCsp);
       frame.remove();
+      if (onResult && !document.hidden) onResult(frameResult);
     }, 800);
   }
 
@@ -325,7 +328,62 @@
     return env;
   }
 
-  return { init: init, detect: detect, plan: plan };
+  /*
+   * Links and buttons marked data-outapp open their address in the default browser:
+   *   <a href="https://example.com" data-outapp>  or  <button data-outapp="https://example.com">
+   * Outside in-app browsers, or where the app offers no way out, they work as usual.
+   */
+  var bound = false;
+  function bindLinks() {
+    if (bound || typeof document === 'undefined') return;
+    bound = true;
+    var env = detect(navigator.userAgent, navigator.maxTouchPoints);
+    var tried = null; // the element whose way out was tried without the visitor leaving
+    document.addEventListener('visibilitychange', function () { if (document.hidden) tried = null; });
+
+    document.addEventListener('click', function (e) {
+      var el = e.target.closest && e.target.closest('[data-outapp]');
+      if (!el || e.button) return;
+      var isLink = el.tagName === 'A' && el.href;
+      var url;
+      try { url = isLink ? el.href : new URL(el.getAttribute('data-outapp'), location.href).href; } catch (err) { return; }
+      var p = plan(env, url);
+
+      // Nothing to try, or it was tried and the visitor taps again: open it here, so nobody gets stuck.
+      if (!p.href || tried === el || (p.auto === 'frame' && frameResult === 'broken')) {
+        tried = null;
+        if (!isLink) window.location.href = url;
+        return;
+      }
+      if (p.auto === 'frame' && frameResult === null) {
+        e.preventDefault();
+        leaveByFrame(p.href, function (result) {
+          if (result === 'broken') window.location.href = url;
+        });
+        return;
+      }
+
+      tried = el;
+      var link = el;
+      if (!isLink) {
+        link = document.createElement('a');
+        link.style.display = 'none';
+        document.body.appendChild(link);
+      }
+      // Swap the address only for this tap: apps trust a tapped link more than a script.
+      var target = link.getAttribute('target'), href = link.getAttribute('href');
+      link.href = p.href;
+      link.removeAttribute('target');
+      if (!isLink) link.click();
+      setTimeout(function () {
+        if (!isLink) return link.remove();
+        link.setAttribute('href', href);
+        if (target !== null) link.setAttribute('target', target);
+      }, 0);
+    }, true);
+  }
+
+  return { init: init, bindLinks: bindLinks, detect: detect, plan: plan };
 });
 </script>
 </head>
