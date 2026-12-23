@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Outapp demo</title>
+<style>body{font:16px/1.5 system-ui;margin:24px}pre{white-space:pre-wrap;word-break:break-all}</style>
+<script data-manual>
+/*
+ * Outapp: moves a visitor from an in-app browser to their default browser.
+ * script src="outapp.js"> starts by itself (add data-manual to prevent that).
+ * With a bundler: import Outapp from './outapp.js'; Outapp.init();
+ */
+(function (root, factory) {
+  var api = factory();
+  if (typeof module === 'object' && module.exports) { module.exports = api; return; }
+  root.Outapp = api;
+  var script = document.currentScript;
+  if (script && script.hasAttribute('data-manual')) return;
+  api.init(root.OUTAPP_OPTIONS);
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  // Order matters: Messenger's user agent also matches Facebook.
+  var APPS = [
+    ['instagram', /Instagram/i],
+    ['threads', /Barcelona/i],
+    ['messenger', /FBAN\/Messenger|FB_IAB\/(MESSENGER|Orca)/i],
+    ['facebook', /FBAN|FBAV|FB_IAB|FBIOS/],
+    ['tiktok', /musical_ly|BytedanceWebview|TikTok|\btrill/i],
+    ['twitter', /Twitter for|TwitterAndroid/i],
+    ['linkedin', /LinkedInApp/i],
+    ['snapchat', /Snapchat/i],
+    ['pinterest', /\[Pinterest\/|Pinterest for/i],
+    ['wechat', /MicroMessenger/i],
+    ['line', /\bLine\/\d/],
+    ['telegram', /Telegram-Android/i]
+  ];
+
+  var TEXT = {
+    ru: {
+      title: 'Откройте в своём браузере',
+      body: 'Встроенный браузер приложения может ломать вход и оплату.',
+      open: 'Открыть в браузере',
+      safari: 'Открыть в Safari',
+      menu: 'Меню приложения (⋯ или ⋮) → «Открыть в браузере»',
+      or: 'Или вручную: ',
+      again: 'Попробовать ещё раз',
+      copy: 'Скопировать ссылку',
+      copied: 'Ссылка скопирована',
+      stay: 'Остаться здесь'
+    },
+    en: {
+      title: 'Open in your browser',
+      body: 'This in-app browser can break sign-in and payments.',
+      open: 'Open in browser',
+      safari: 'Open in Safari',
+      menu: 'App menu (⋯ or ⋮) → “Open in browser”',
+      or: 'Or manually: ',
+      again: 'Try again',
+      copy: 'Copy link',
+      copied: 'Link copied',
+      stay: 'Stay here'
+    }
+  };
+
+  var DEFAULTS = {
+    auto: true,               // try to leave without a tap where possible
+    prompt: true,             // show the sheet if the visitor is still here
+    promptDelay: 1000,
+    safariFallback: true,     // iOS: offer Safari where the default browser is unreachable
+    anyAndroidWebView: true,  // also handle unknown apps; turn off if your own app shows this site
+    lang: null,               // 'ru' | 'en'; null = from the device
+    text: null,               // overrides for TEXT
+    url: null,                // null = current page
+    userAgent: null           // for testing
+  };
+
+  function detect(ua, touchPoints) {
+    ua = ua || '';
+    var os = /Android/i.test(ua) ? 'android'
+      : /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && touchPoints > 1) ? 'ios'
+      : null;
+    var app = null;
+    for (var i = 0; os && i < APPS.length && !app; i++) {
+      if (APPS[i][1].test(ua)) app = APPS[i][0];
+    }
+    if (!app && os === 'android' && /; wv\)/.test(ua)) app = 'webview';
+    return { os: os, app: app };
+  }
+
+  /*
+   * Returns { href, target, auto }.
+   * target: 'default' = default browser, 'safari' = Safari only, null = only the app's menu works.
+   * auto: 'frame' | 'location' | 'meta' | null (needs a tap).
+   */
+  function plan(env, url) {
+    var none = { href: null, target: null, auto: null };
+    if (!env.app) return none;
+    var u;
+    try { u = new URL(url); } catch (e) { return none; }
+    if (!/^https?:$/.test(u.protocol)) return none;
+    url = u.href;
+
+    if (env.app === 'line') { // LINE's documented parameter
+      u.searchParams.set('openExternalBrowser', '1');
+      return { href: u.href, target: 'default', auto: 'location' };
+    }
+    if (env.app === 'wechat') return none; // blocks external schemes
+
+    if (env.os === 'android') {
+      // No package=, so Android itself picks the default browser.
+      // No APP_BROWSER selector either: in tests it opened Chrome instead of the default browser.
+      return {
+        href: url.replace(/^https?:/, 'intent:') +
+          '#Intent;scheme=' + u.protocol.slice(0, -1) +
+          ';action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end',
+        target: 'default',
+        auto: 'frame'
+      };
+    }
+
+    // Undocumented Meta schemes. Scripted navigation to them is reported to be dropped; meta refresh is not.
+    var scheme = { instagram: 'instagram', threads: 'barcelona' }[env.app];
+    if (scheme) {
+      return {
+        href: scheme + '://extbrowser/?url=' + encodeURIComponent(url),
+        target: 'default',
+        auto: 'meta'
+      };
+    }
+    if (env.app === 'tiktok') return none; // reported to refuse x-safari
+    return { href: 'x-safari-' + url, target: 'safari', auto: null };
+  }
+
+  // Storage may be blocked in a WebView, so every access is guarded.
+  function seen(key) {
+    try { return sessionStorage.getItem('outapp:' + key) === '1'; } catch (e) { return false; }
+  }
+  function mark(key) {
+    try { sessionStorage.setItem('outapp:' + key, '1'); } catch (e) {}
+  }
+
+  // Guards against loops, including across WebViews of the same app.
+  function cooledDown() {
+    try {
+      var now = Date.now();
+      if (Math.abs(now - Number(localStorage.getItem('outapp:auto'))) < 10000) return false;
+      localStorage.setItem('outapp:auto', String(now));
+      return true;
+    } catch (e) { return null; } // storage blocked: unknown
+  }
+
+  // What the hidden frame showed: 'caught' = the app intercepts intent://, 'broken' = it cannot
+  // handle it, 'unknown' = the site's CSP stopped the frame, null = not tried yet.
+  var frameResult = null;
+  var secondTry = null;
+
+  /*
+   * Tries intent:// in a hidden frame first. If the app cannot handle it, only the frame breaks.
+   * If the app caught it but the visitor is still here, navigating the page itself is safe too,
+   * and some apps react only to that.
+   */
+  function leaveByFrame(href) {
+    var csp = false;
+    var hadFocus = document.hasFocus();
+    clearTimeout(secondTry);
+    function onLeave() { clearTimeout(secondTry); secondTry = null; }
+    function onCsp(e) { if (/^frame-src|^child-src|^default-src/.test(e.violatedDirective)) csp = true; }
+    document.addEventListener('visibilitychange', onLeave);
+    window.addEventListener('blur', onLeave);
+    document.addEventListener('securitypolicyviolation', onCsp);
+
+    var frame = document.createElement('iframe');
+    frame.style.display = 'none';
+    frame.src = href;
+    document.documentElement.appendChild(frame);
+
+    setTimeout(function () {
+      var readable = false;
+      // A caught navigation leaves the frame blank and readable; an error page is not readable.
+      try { readable = !!frame.contentDocument; } catch (e) {}
+      frameResult = csp ? 'unknown' : readable ? 'caught' : 'broken';
+      document.removeEventListener('securitypolicyviolation', onCsp);
+      frame.remove();
+    }, 800);
+
+    // A phone may need a while to start the browser; going earlier would open the page twice.
+    secondTry = setTimeout(function () {
+      document.removeEventListener('visibilitychange', onLeave);
+      window.removeEventListener('blur', onLeave);
+      if (document.hidden || (hadFocus && !document.hasFocus())) return;
+      if (frameResult === 'caught') window.location.href = href;
+    }, 2000);
+  }
+
+  function leave(p) {
+    if (p.auto === 'frame') leaveByFrame(p.href);
+    else if (p.auto === 'meta') {
+      var meta = document.createElement('meta');
+      meta.httpEquiv = 'refresh';
+      meta.content = '0;url=' + p.href;
+      document.head.appendChild(meta);
+    } else {
+      window.location.href = p.href;
+    }
+  }
+
+  function copy(text) {
+    function legacy() {
+      var area = document.createElement('textarea');
+      area.value = text;
+      area.style.cssText = 'position:fixed;top:0;opacity:0';
+      document.body.appendChild(area);
+      area.select();
+      area.setSelectionRange(0, text.length);
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) {}
+      area.remove();
+      return ok;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { return true; }, legacy);
+    }
+    return Promise.resolve(legacy());
+  }
+
+  var CSS =
+    ':host{all:initial}' +
+    '.back{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:flex-end;background:rgba(0,0,0,.5);' +
+    'font:16px/1.4 -apple-system,BlinkMacSystemFont,Roboto,sans-serif}' +
+    '.sheet{box-sizing:border-box;width:100%;max-width:480px;margin:0 auto;padding:24px 20px calc(16px + env(safe-area-inset-bottom));' +
+    'border-radius:20px 20px 0 0;background:#fff;color:#111;text-align:center}' +
+    '.hint{padding:12px;border-radius:12px;background:#fff3c4;color:#111;font-weight:600}' +
+    'h2{margin:0 0 8px;font-size:20px}p{margin:0 0 16px}p:not(.hint){color:#555}' +
+    '.btn{box-sizing:border-box;display:block;width:100%;min-height:48px;margin:0 0 8px;padding:12px;border:0;border-radius:12px;' +
+    'font:inherit;font-weight:600;text-decoration:none;background:#eee;color:#111;cursor:pointer}' +
+    '.main{background:#111;color:#fff}.link{background:none;color:#555;font-weight:400;margin:0}' +
+    '@media(prefers-color-scheme:dark){.sheet{background:#1c1c1e;color:#fff}p:not(.hint),.link{color:#aaa}' +
+    '.btn{background:#333;color:#fff}.main{background:#fff;color:#111}.link{background:none;color:#aaa}}';
+
+  function showPrompt(p, url, t) {
+    if (document.getElementById('outapp')) return;
+    var host = document.createElement('div');
+    host.id = 'outapp';
+    var shadow = host.attachShadow({ mode: 'open' });
+
+    function add(parent, tag, cls, text) {
+      var el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text) el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    }
+
+    add(shadow, 'style', '', CSS);
+    var sheet = add(add(shadow, 'div', 'back'), 'div', 'sheet');
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-modal', 'true');
+    sheet.setAttribute('aria-label', t.title);
+    add(sheet, 'h2', '', t.title);
+    add(sheet, 'p', '', t.body);
+    if (p.href) {
+      // A real link: in-app browsers trust a tap more than a script.
+      var go = add(sheet, 'a', 'btn main', p.target === 'safari' ? t.safari : t.open);
+      go.href = p.href;
+      if (p.auto === 'frame') {
+        go.addEventListener('click', function (e) {
+          // The plain link is the strongest option, but shows an error page if the app cannot handle it.
+          if (frameResult !== 'caught' && frameResult !== 'unknown') {
+            e.preventDefault();
+            leaveByFrame(p.href);
+          } else {
+            clearTimeout(secondTry);
+          }
+          setTimeout(function () {
+            if (document.hidden) return;
+            go.textContent = t.again;
+            menu.className = 'hint';
+          }, 1500);
+        });
+      }
+    }
+    var menu = add(sheet, 'p', p.href && frameResult !== 'broken' ? '' : 'hint', (p.href ? t.or : '') + t.menu);
+    var copyBtn = add(sheet, 'button', 'btn', t.copy);
+    copyBtn.onclick = function () {
+      copy(url).then(function (ok) { copyBtn.textContent = ok ? t.copied : url; });
+    };
+    add(sheet, 'button', 'btn link', t.stay).onclick = function () {
+      mark('stay');
+      host.remove();
+    };
+    document.body.appendChild(host);
+  }
+
+  function init(options) {
+    if (typeof window === 'undefined') return null; // SSR
+    var o = Object.assign({}, DEFAULTS, options);
+    var env = detect(o.userAgent || navigator.userAgent, navigator.maxTouchPoints);
+    if (!env.app || window.top !== window) return env;
+    if (env.app === 'webview' && !o.anyAndroidWebView) return env;
+
+    var url = o.url || window.location.href;
+    var p = plan(env, url);
+    if (p.target === 'safari' && !o.safariFallback) p = { href: null, target: null, auto: null };
+
+    if (o.auto && p.auto && !seen('stay')) {
+      var ready = cooledDown();
+      // With storage blocked, only the frame is safe: a reload could repeat forever.
+      if (ready || (ready === null && p.auto === 'frame')) leave(p);
+    }
+
+    if (o.prompt && !seen('stay')) {
+      var lang = o.lang || (/^ru/i.test(navigator.language) ? 'ru' : 'en');
+      var t = Object.assign({}, TEXT[lang] || TEXT.en, o.text);
+      var show = function () { setTimeout(function () { showPrompt(p, url, t); }, o.promptDelay); };
+      if (document.body) show();
+      else document.addEventListener('DOMContentLoaded', show);
+    }
+    return env;
+  }
+
+  return { init: init, detect: detect, plan: plan };
+});
+</script>
+</head>
+<body>
+<h1>Outapp demo</h1>
+<p>Откройте эту страницу по ссылке из Instagram, Facebook, TikTok и т. д.</p>
+<pre id="info"></pre>
+<script>
+  // ?ua=... подменяет User-Agent, чтобы посмотреть окно на компьютере
+  var ua = new URLSearchParams(location.search).get('ua');
+  var env = Outapp.init({ userAgent: ua, auto: !ua });
+  document.getElementById('info').textContent =
+    JSON.stringify({ env: env, plan: Outapp.plan(env, location.href), ua: navigator.userAgent }, null, 2);
+</script>
+</body>
+</html>
