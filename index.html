@@ -154,21 +154,12 @@
   // What the hidden frame showed: 'caught' = the app intercepts intent://, 'broken' = it cannot
   // handle it, 'unknown' = the site's CSP stopped the frame, null = not tried yet.
   var frameResult = null;
-  var secondTry = null;
 
-  /*
-   * Tries intent:// in a hidden frame first. If the app cannot handle it, only the frame breaks.
-   * If the app caught it but the visitor is still here, navigating the page itself is safe too,
-   * and some apps react only to that.
-   */
+  // Tries intent:// in a hidden frame: if the app cannot handle it, only the frame breaks.
+  // No automatic second try: if the app asks "Leave the app?", it would open that dialog twice.
   function leaveByFrame(href) {
     var csp = false;
-    var hadFocus = document.hasFocus();
-    clearTimeout(secondTry);
-    function onLeave() { clearTimeout(secondTry); secondTry = null; }
     function onCsp(e) { if (/^frame-src|^child-src|^default-src/.test(e.violatedDirective)) csp = true; }
-    document.addEventListener('visibilitychange', onLeave);
-    window.addEventListener('blur', onLeave);
     document.addEventListener('securitypolicyviolation', onCsp);
 
     var frame = document.createElement('iframe');
@@ -184,14 +175,6 @@
       document.removeEventListener('securitypolicyviolation', onCsp);
       frame.remove();
     }, 800);
-
-    // A phone may need a while to start the browser; going earlier would open the page twice.
-    secondTry = setTimeout(function () {
-      document.removeEventListener('visibilitychange', onLeave);
-      window.removeEventListener('blur', onLeave);
-      if (document.hidden || (hadFocus && !document.hasFocus())) return;
-      if (frameResult === 'caught') window.location.href = href;
-    }, 2000);
   }
 
   function leave(p) {
@@ -239,8 +222,26 @@
     '@media(prefers-color-scheme:dark){.sheet{background:#1c1c1e;color:#fff}p:not(.hint),.link{color:#aaa}' +
     '.btn{background:#333;color:#fff}.main{background:#fff;color:#111}.link{background:none;color:#aaa}}';
 
+  /*
+   * Apps often ask "Leave the app?" first, and the sheet must come after that dialog, not under it.
+   * A page cannot see the dialog (in tests a WebView got no blur event), so when mayBeAsked()
+   * is true, the sheet waits for proof that it is gone: a touch on the page or a return to it.
+   */
+  function promptWhenFree(delay, mayBeAsked, show) {
+    var start = Date.now(), done = false;
+    var events = ['touchend', 'click', 'scroll', 'visibilitychange'];
+    function finish() {
+      if (done || document.hidden) return;
+      done = true;
+      events.forEach(function (type) { document.removeEventListener(type, onProof, true); });
+      show();
+    }
+    function onProof() { if (Date.now() - start >= delay) finish(); }
+    events.forEach(function (type) { document.addEventListener(type, onProof, { capture: true, passive: true }); });
+    setTimeout(function () { if (!mayBeAsked()) finish(); }, delay);
+  }
+
   function showPrompt(p, url, t) {
-    if (document.getElementById('outapp')) return;
     var host = document.createElement('div');
     host.id = 'outapp';
     var shadow = host.attachShadow({ mode: 'open' });
@@ -270,8 +271,6 @@
           if (frameResult !== 'caught' && frameResult !== 'unknown') {
             e.preventDefault();
             leaveByFrame(p.href);
-          } else {
-            clearTimeout(secondTry);
           }
           setTimeout(function () {
             if (document.hidden) return;
@@ -304,16 +303,24 @@
     var p = plan(env, url);
     if (p.target === 'safari' && !o.safariFallback) p = { href: null, target: null, auto: null };
 
+    var launched = false;
     if (o.auto && p.auto && !seen('stay')) {
       var ready = cooledDown();
       // With storage blocked, only the frame is safe: a reload could repeat forever.
-      if (ready || (ready === null && p.auto === 'frame')) leave(p);
+      if (ready || (ready === null && p.auto === 'frame')) {
+        leave(p);
+        launched = true;
+      }
     }
 
     if (o.prompt && !seen('stay')) {
       var lang = o.lang || (/^ru/i.test(navigator.language) ? 'ru' : 'en');
       var t = Object.assign({}, TEXT[lang] || TEXT.en, o.text);
-      var show = function () { setTimeout(function () { showPrompt(p, url, t); }, o.promptDelay); };
+      var show = function () {
+        promptWhenFree(o.promptDelay, function () {
+          return launched && (p.auto === 'meta' || (p.auto === 'frame' && frameResult !== 'broken'));
+        }, function () { showPrompt(p, url, t); });
+      };
       if (document.body) show();
       else document.addEventListener('DOMContentLoaded', show);
     }
