@@ -123,7 +123,9 @@
           '#Intent;scheme=' + u.protocol.slice(0, -1) +
           ';action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end',
         target: 'default',
-        auto: 'frame'
+        // Instagram ignores intent:// from a frame, but answers the page itself with its
+        // "You're leaving our app" dialog. Other apps are probed with a frame first.
+        auto: /^(instagram|facebook|messenger|threads)$/.test(env.app) ? 'location' : 'frame'
       };
     }
 
@@ -164,7 +166,6 @@
   var frameResult = null;
 
   // Tries intent:// in a hidden frame: if the app cannot handle it, only the frame breaks.
-  // No automatic second try: if the app asks "Leave the app?", it would open that dialog twice.
   function leaveByFrame(href, onResult) {
     var csp = false;
     function onCsp(e) { if (/^frame-src|^child-src|^default-src/.test(e.violatedDirective)) csp = true; }
@@ -187,7 +188,18 @@
   }
 
   function leave(p) {
-    if (p.auto === 'frame') leaveByFrame(p.href);
+    if (p.auto === 'frame') {
+      var gone = false;
+      var onGone = function () { gone = true; };
+      ['blur', 'pagehide'].forEach(function (type) { window.addEventListener(type, onGone); });
+      ['visibilitychange', 'touchstart'].forEach(function (type) { document.addEventListener(type, onGone, { passive: true }); });
+      leaveByFrame(p.href);
+      // The app caught the link but nothing happened: it may only listen to the page itself.
+      // Not earlier: a slow phone would open the browser twice.
+      setTimeout(function () {
+        if (!gone && !document.hidden && frameResult === 'caught') window.location.href = p.href;
+      }, 2000);
+    }
     else if (p.auto === 'meta') {
       var meta = document.createElement('meta');
       meta.httpEquiv = 'refresh';
@@ -312,10 +324,12 @@
 
     var launched = false;
     if (o.auto && p.auto && !seen('stay')) {
-      var ready = cooledDown(p.auto === 'location' ? 10000 : 3000);
-      // With storage blocked, only the frame is safe: a reload could repeat forever.
-      if (ready || (ready === null && p.auto === 'frame')) {
-        leave(p);
+      var ready = cooledDown(/^http/.test(p.href) ? 10000 : 3000);
+      // With storage blocked, only ways that do not reload the page are safe: it could repeat forever.
+      if (ready || (ready === null && !/^http/.test(p.href))) {
+        if (p.auto === 'location' && document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', function () { leave(p); });
+        } else leave(p);
         launched = true;
       }
     }
@@ -326,7 +340,7 @@
       var show = function () {
         if (!launched) return showPrompt(p, url, t);
         promptAfterDialog(o, function () {
-          return p.auto === 'meta' || (p.auto === 'frame' && frameResult !== 'broken');
+          return p.auto !== 'frame' || frameResult !== 'broken';
         }, function () { showPrompt(p, url, t); });
       };
       if (document.body) show();
