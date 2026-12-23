@@ -39,6 +39,7 @@
 
   var TEXT = {
     ru: {
+      ask: 'Открыть вне приложения?',
       title: 'Откройте в своём браузере',
       body: 'Встроенный браузер приложения может ломать вход и оплату.',
       open: 'Открыть в браузере',
@@ -51,6 +52,7 @@
       stay: 'Остаться здесь'
     },
     en: {
+      ask: 'Open outside this app?',
       title: 'Open in your browser',
       body: 'This in-app browser can break sign-in and payments.',
       open: 'Open in browser',
@@ -66,8 +68,8 @@
 
   var DEFAULTS = {
     auto: true,               // try to leave without a tap where possible
-    prompt: true,             // show the sheet if the visitor is still here
-    promptDelay: 1000,
+    prompt: true,             // show the two windows if the visitor is still here
+    promptDelay: 1000,        // after an automatic try; without one the window opens at once
     safariFallback: true,     // iOS: offer Safari where the default browser is unreachable
     anyAndroidWebView: true,  // also handle unknown apps; turn off if your own app shows this site
     lang: null,               // 'ru' | 'en'; null = from the device
@@ -92,7 +94,7 @@
   /*
    * Returns { href, target, auto }.
    * target: 'default' = default browser, 'safari' = Safari only, null = only the app's menu works.
-   * auto: 'frame' | 'location' | 'meta' | null (needs a tap).
+   * auto: 'frame' | 'location' | null (needs a tap).
    */
   function plan(env, url) {
     var none = { href: null, target: null, auto: null };
@@ -120,13 +122,14 @@
       };
     }
 
-    // Undocumented Meta schemes. Scripted navigation to them is reported to be dropped; meta refresh is not.
+    // Undocumented Meta schemes. No automatic try: the app asks for confirmation,
+    // and its dialog would open on top of our window.
     var scheme = { instagram: 'instagram', threads: 'barcelona' }[env.app];
     if (scheme) {
       return {
         href: scheme + '://extbrowser/?url=' + encodeURIComponent(url),
         target: 'default',
-        auto: 'meta'
+        auto: null
       };
     }
     if (env.app === 'tiktok') return none; // reported to refuse x-safari
@@ -179,14 +182,7 @@
 
   function leave(p) {
     if (p.auto === 'frame') leaveByFrame(p.href);
-    else if (p.auto === 'meta') {
-      var meta = document.createElement('meta');
-      meta.httpEquiv = 'refresh';
-      meta.content = '0;url=' + p.href;
-      document.head.appendChild(meta);
-    } else {
-      window.location.href = p.href;
-    }
+    else window.location.href = p.href;
   }
 
   function copy(text) {
@@ -218,30 +214,17 @@
     'h2{margin:0 0 8px;font-size:20px}p{margin:0 0 16px}p:not(.hint){color:#555}' +
     '.btn{box-sizing:border-box;display:block;width:100%;min-height:48px;margin:0 0 8px;padding:12px;border:0;border-radius:12px;' +
     'font:inherit;font-weight:600;text-decoration:none;background:#eee;color:#111;cursor:pointer}' +
+    '.back.center{align-items:center}.card{width:calc(100% - 40px);border-radius:20px;padding-bottom:16px}' +
     '.main{background:#111;color:#fff}.link{background:none;color:#555;font-weight:400;margin:0}' +
     '@media(prefers-color-scheme:dark){.sheet{background:#1c1c1e;color:#fff}p:not(.hint),.link{color:#aaa}' +
     '.btn{background:#333;color:#fff}.main{background:#fff;color:#111}.link{background:none;color:#aaa}}';
 
   /*
-   * Apps often ask "Leave the app?" first, and the sheet must come after that dialog, not under it.
-   * A page cannot see the dialog (in tests a WebView got no blur event), so when mayBeAsked()
-   * is true, the sheet waits for proof that it is gone: a touch on the page or a return to it.
+   * Two windows in a row. First a card in the middle: open or stay. "Stay" leads straight to the
+   * bottom sheet, which adds the manual ways out. "Stay" there closes it for the session.
    */
-  function promptWhenFree(delay, mayBeAsked, show) {
-    var start = Date.now(), done = false;
-    var events = ['touchend', 'click', 'scroll', 'visibilitychange'];
-    function finish() {
-      if (done || document.hidden) return;
-      done = true;
-      events.forEach(function (type) { document.removeEventListener(type, onProof, true); });
-      show();
-    }
-    function onProof() { if (Date.now() - start >= delay) finish(); }
-    events.forEach(function (type) { document.addEventListener(type, onProof, { capture: true, passive: true }); });
-    setTimeout(function () { if (!mayBeAsked()) finish(); }, delay);
-  }
-
   function showPrompt(p, url, t) {
+    if (document.getElementById('outapp')) return;
     var host = document.createElement('div');
     host.id = 'outapp';
     var shadow = host.attachShadow({ mode: 'open' });
@@ -254,41 +237,58 @@
       return el;
     }
 
-    add(shadow, 'style', '', CSS);
-    var sheet = add(add(shadow, 'div', 'back'), 'div', 'sheet');
-    sheet.setAttribute('role', 'dialog');
-    sheet.setAttribute('aria-modal', 'true');
-    sheet.setAttribute('aria-label', t.title);
-    add(sheet, 'h2', '', t.title);
-    add(sheet, 'p', '', t.body);
-    if (p.href) {
-      // A real link: in-app browsers trust a tap more than a script.
-      var go = add(sheet, 'a', 'btn main', p.target === 'safari' ? t.safari : t.open);
-      go.href = p.href;
-      if (p.auto === 'frame') {
-        go.addEventListener('click', function (e) {
-          // The plain link is the strongest option, but shows an error page if the app cannot handle it.
-          if (frameResult !== 'caught' && frameResult !== 'unknown') {
-            e.preventDefault();
-            leaveByFrame(p.href);
-          }
-          setTimeout(function () {
-            if (document.hidden) return;
-            go.textContent = t.again;
-            menu.className = 'hint';
-          }, 1500);
-        });
-      }
+    function openWindow(center, title) {
+      shadow.textContent = '';
+      add(shadow, 'style', '', CSS);
+      var box = add(add(shadow, 'div', center ? 'back center' : 'back'), 'div', center ? 'sheet card' : 'sheet');
+      box.setAttribute('role', 'dialog');
+      box.setAttribute('aria-modal', 'true');
+      box.setAttribute('aria-label', title);
+      add(box, 'h2', '', title);
+      add(box, 'p', '', t.body);
+      return box;
     }
-    var menu = add(sheet, 'p', p.href && frameResult !== 'broken' ? '' : 'hint', (p.href ? t.or : '') + t.menu);
-    var copyBtn = add(sheet, 'button', 'btn', t.copy);
-    copyBtn.onclick = function () {
-      copy(url).then(function (ok) { copyBtn.textContent = ok ? t.copied : url; });
-    };
-    add(sheet, 'button', 'btn link', t.stay).onclick = function () {
-      mark('stay');
-      host.remove();
-    };
+
+    // A real link: in-app browsers trust a tap more than a script.
+    function addLink(box, onBroken) {
+      var go = add(box, 'a', 'btn main', p.target === 'safari' ? t.safari : t.open);
+      go.href = p.href;
+      if (p.auto !== 'frame') return;
+      go.addEventListener('click', function (e) {
+        // The plain link is the strongest option, but shows an error page if the app cannot handle it.
+        if (frameResult !== 'caught' && frameResult !== 'unknown') {
+          e.preventDefault();
+          leaveByFrame(p.href);
+        }
+        setTimeout(function () {
+          if (document.hidden) return;
+          go.textContent = t.again;
+          if (frameResult === 'broken') onBroken();
+        }, 1500);
+      });
+    }
+
+    function first() {
+      var box = openWindow(true, t.ask);
+      addLink(box, second);
+      add(box, 'button', 'btn link', t.stay).onclick = second;
+    }
+
+    function second() {
+      var box = openWindow(false, t.title);
+      if (p.href) addLink(box, function () { menu.className = 'hint'; });
+      var menu = add(box, 'p', p.href && frameResult !== 'broken' ? '' : 'hint', (p.href ? t.or : '') + t.menu);
+      var copyBtn = add(box, 'button', 'btn', t.copy);
+      copyBtn.onclick = function () {
+        copy(url).then(function (ok) { copyBtn.textContent = ok ? t.copied : url; });
+      };
+      add(box, 'button', 'btn link', t.stay).onclick = function () {
+        mark('stay');
+        host.remove();
+      };
+    }
+
+    if (p.href) first(); else second(); // nothing to open: only the manual ways are left
     document.body.appendChild(host);
   }
 
@@ -317,9 +317,7 @@
       var lang = o.lang || (/^ru/i.test(navigator.language) ? 'ru' : 'en');
       var t = Object.assign({}, TEXT[lang] || TEXT.en, o.text);
       var show = function () {
-        promptWhenFree(o.promptDelay, function () {
-          return launched && (p.auto === 'meta' || (p.auto === 'frame' && frameResult !== 'broken'));
-        }, function () { showPrompt(p, url, t); });
+        setTimeout(function () { showPrompt(p, url, t); }, launched ? o.promptDelay : 0);
       };
       if (document.body) show();
       else document.addEventListener('DOMContentLoaded', show);
